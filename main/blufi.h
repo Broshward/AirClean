@@ -35,3 +35,5 @@ void set_dhcp();
 #include "freertos/FreeRTOS.h"
 extern TaskHandle_t history_task_handle;
 extern TaskHandle_t tcptask;
+
+extern bool is_wifi_connected;

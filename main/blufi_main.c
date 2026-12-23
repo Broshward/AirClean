@@ -73,6 +73,8 @@ static uint8_t example_wifi_retry = 0;
 static bool gl_sta_connected = false;
 static bool gl_sta_got_ip = false;
 static bool ble_is_connected = false;
+bool is_wifi_connected = false;
+
 static uint8_t gl_sta_bssid[6];
 static uint8_t gl_sta_ssid[32];
 static int gl_sta_ssid_len;
@@ -286,6 +288,8 @@ static void ip_event_handler(void* arg, esp_event_base_t event_base,
         } else {
             BLUFI_INFO("BLUFI BLE is not connected yet\n");
         }
+		xTaskCreate(check_server_reachability_task, "srv_chk", 3072, NULL, 5, NULL); //Нужно для таймера светодиода индикации
+		is_wifi_connected = true;
         break;
     }
     default:
@@ -329,6 +333,8 @@ static void wifi_event_handler(void* arg, esp_event_base_t event_base,
         gl_sta_ssid_len = 0;
         xEventGroupClearBits(wifi_event_group, CONNECTED_BIT);
 		xTaskNotifyGive(reconnect_task);
+		is_wifi_connected = false;
+		set_led_state(LED_STATE_OFF);
         break;
     case WIFI_EVENT_AP_START:
         esp_wifi_get_mode(&mode);

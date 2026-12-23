@@ -33,6 +33,129 @@ esp_timer_handle_t log_timer, send_timer;
 
 bool gl_unsent=false; // Это нужно, для выгрузки истории
 
+#define MAX_SERVER_ERRORS 10
+#define ERR_MSG_LEN 40
+
+typedef struct {
+    uint32_t timestamp;
+    char message[ERR_MSG_LEN];
+} server_error_t;
+
+// Статический кольцевой буфер ошибок в RAM
+static server_error_t error_log_ram[MAX_SERVER_ERRORS];
+static int err_head = 0;
+static int err_count = 0;
+
+static led_state_t current_led_state = LED_STATE_OFF;
+static esp_timer_handle_t led_timer = NULL;
+static bool led_phase_on = false;
+#define BLINK_GPIO 8
+
+static void led_timer_callback(void *arg) 
+{
+    if (current_led_state == LED_STATE_WIFI_ONLY) {
+        if (!led_phase_on) {
+            gpio_set_level(BLINK_GPIO, 0); // ON
+            led_phase_on = true;
+            esp_timer_start_once(led_timer, 500000);  // 0.5 сек
+        } else {
+            gpio_set_level(BLINK_GPIO, 1); // OFF
+            led_phase_on = false;
+            esp_timer_start_once(led_timer, 2200000); // 2.2 сек (итого 3.0 сек)
+        }
+    } 
+    else if (current_led_state == LED_STATE_SERVER_REACH) {
+        if (!led_phase_on) {
+            gpio_set_level(BLINK_GPIO, 0); // ON
+            led_phase_on = true;
+            esp_timer_start_once(led_timer, 1000000); // 1.0 сек
+        } else {
+            gpio_set_level(BLINK_GPIO, 1); // OFF
+            led_phase_on = false;
+            esp_timer_start_once(led_timer, 1000000); // 1.0 сек
+        }
+    }
+}
+
+void set_led_state(led_state_t new_state) 
+{
+    if (current_led_state == new_state) return;
+    current_led_state = new_state;
+
+    if (led_timer == NULL) {
+        const esp_timer_create_args_t timer_args = {
+            .callback = &led_timer_callback,
+            .name = "status_led"
+        };
+        esp_timer_create(&timer_args, &led_timer);
+    }
+
+    // Останавливаем текущий отсчет перед сменой режима
+    if (esp_timer_is_active(led_timer)) {
+        esp_timer_stop(led_timer);
+    }
+
+    switch (new_state) {
+        case LED_STATE_OFF:
+            gpio_set_level(BLINK_GPIO, 1); // Выключен
+            break;
+
+        case LED_STATE_DATA_OK:
+            gpio_set_level(BLINK_GPIO, 0); // Горит постоянно
+            break;
+
+        case LED_STATE_WIFI_ONLY:
+        case LED_STATE_SERVER_REACH:
+            led_phase_on = false;
+            esp_timer_start_once(led_timer, 10000); // Мгновенный старт цикла (через 10 мс)
+            break;
+    }
+}
+
+// Функция записи ошибки в RAM
+void log_server_error_to_ram(const char* msg) 
+{
+    time_t now;
+    time(&now);
+    
+    error_log_ram[err_head].timestamp = (uint32_t)now;
+    
+    // Копируем текст ошибки, безопасно обрезая до 39 символов + нуль
+    strncpy(error_log_ram[err_head].message, msg, ERR_MSG_LEN - 1);
+    error_log_ram[err_head].message[ERR_MSG_LEN - 1] = '\0';
+    
+    // Двигаем голову кольца ошибок вперед
+    err_head = (err_head + 1) % MAX_SERVER_ERRORS;
+    
+    if (err_count < MAX_SERVER_ERRORS) {
+        err_count++;
+    }
+}
+//Функция отправки ошибок
+void send_server_errors(void) 
+{
+    if (err_count == 0) {
+        send_ble_data("ERR_LOG|EMPTY");
+        return;
+    }
+
+    // Выгружаем логи от самых старых к самым новым
+    // Вычисляем индекс самой старой записи
+    int start_idx = (err_head - err_count + MAX_SERVER_ERRORS) % MAX_SERVER_ERRORS;
+    
+    for (int i = 0; i < err_count; i++) {
+        int idx = (start_idx + i) % MAX_SERVER_ERRORS;
+        
+        char ble_err_packet[128];
+        // Префикс LOG_ERR|Время_ошибки|Текст
+        snprintf(ble_err_packet, sizeof(ble_err_packet), "LOG_ERR|%lu|%s", 
+                 error_log_ram[idx].timestamp, error_log_ram[idx].message);
+        
+        send_ble_data(ble_err_packet);
+        vTaskDelay(pdMS_TO_TICKS(15)); // Микро-пауза для стабильности BLE
+    }
+}
+
 #define NVS_STORAGE_NAMESPACE "storage"
 
 void save_log_interval_to_nvs(uint32_t interval) 
@@ -76,7 +199,6 @@ uint32_t read_log_interval_from_nvs(void)
     return interval;
 }
 
-#define BLINK_GPIO 8
 void configure_led(void)
 {
     gpio_reset_pin(BLINK_GPIO);
@@ -244,9 +366,9 @@ void after_success()
 //    time_t now;
 //    time(&now);
 //    mcp_write_bytes(MCP79410_RTC_RAM_ADDR, 0x20, (uint8_t*)&now, 4);
-
-	gpio_set_level(BLINK_GPIO, 0); // LED is on
+	set_led_state(LED_STATE_DATA_OK); // Горит постоянно
 }
+
 void after_failure()
 {
     ESP_LOGE(TCP_TAG, "Failure sending to server.");
@@ -254,10 +376,16 @@ void after_failure()
     // 1. Откатываем хвост (не подтверждаем отправку из флешки)
     current_tail_addr = read_tail_from_eeprom();
 
-	gpio_set_level(BLINK_GPIO, 1); // LED is off
+//save_tail_to_eeprom(current_tail_addr);
+	// Если Wi-Fi всё ещё подключен, показываем, что связь с роутером есть, а с сервером — нет:
+	if (is_wifi_connected) { 
+	set_led_state(LED_STATE_WIFI_ONLY);
+	} else {
+	set_led_state(LED_STATE_OFF);
+	}
 }
 
-#define HOST_IP_ADDR  "narodmon.ru"//"192.168.43.105" //"narodmon.ru"
+#define HOST_IP_ADDR  "narodmon.ru" //"192.168.43.105" //"narodmon.ru"
 #define PORT 8283			// narodmon.com TCP-port address
 
 void tcp_clientTask(void *pvParameters)
@@ -364,15 +492,25 @@ void tcp_clientTask(void *pvParameters)
             else {
                 rx_buffer[len] = 0; // Null-terminate whatever we received and treat like a string
                 ESP_LOGI(TCP_TAG, "Answer: %s", rx_buffer);
-				if (strncmp(rx_buffer,"OK",2)) 
-					after_failure();
-				else if(strstr(rx_buffer, "TIME")!=NULL && strstr(rx_buffer,"> NOW") != NULL) {
-					ESP_LOGE(TCP_TAG, "Server rejected future timestamp!");
+				if (strncmp(rx_buffer,"OK",2)==0) {
+					after_success();
+				} else {
+					// СЕРВЕР ОТВЕТИЛ ОШИБКОЙ! 
+					// Формируем пакет для BLE-лога: ERR|текст_ошибки
+					log_server_error_to_ram(rx_buffer); // Запоминаем ошибку в ОЗУ платы
+					// Отправляем ошибку в телефон, чтобы пользователь её увидел
+					char ble_err_str[160];
+					snprintf(ble_err_str, sizeof(ble_err_str), "ERR|%s", rx_buffer);
+					send_ble_data(ble_err_str);
+
+					// Buzzer signal add needed
+
 					save_tail_to_eeprom(current_tail_addr); 
 					ESP_LOGW(TCP_TAG, "Tail moved forward to skip problematic packet.");
-				}
-				else {
-					after_success();
+					if(strstr(rx_buffer, "TIME")!=NULL && strstr(rx_buffer,"> NOW") != NULL) {
+					} else if (strstr(rx_buffer, "INTERVAL")!=NULL ) {
+					} else {
+					}
 				}
 				
             }
@@ -391,6 +529,7 @@ void timeTask(void *pvParameters)
 			rtc_to_system_time(); // Синхронизируем с внутренними часами 
 			count=0;
 		}
+		
 		time_t now;
 		time(&now);
 		char payload[35];
@@ -445,3 +584,36 @@ void history_export_task(void *pvParameters)
         ESP_LOGI("HIST_TASK", "History dump finished, going to sleep.");
     }
 }
+
+void check_server_reachability_task(void *pvParameters) 
+{
+    // 1. Сначала ставим индикацию "Есть только Wi-Fi"
+    set_led_state(LED_STATE_WIFI_ONLY);
+
+    // 2. Пробуем резолвить и открыть TCP-сокет до narodmon.ru:8283
+    struct addrinfo hints = { .ai_family = AF_INET, .ai_socktype = SOCK_STREAM };
+    struct addrinfo *res = NULL;
+
+    if (getaddrinfo("narodmon.ru", "8283", &hints, &res) == 0 && res != NULL) {
+        int sock = socket(res->ai_family, res->ai_socktype, 0);
+        if (sock >= 0) {
+            // Ставим таймаут на подключение 3 секунды
+            struct timeval timeout = { .tv_sec = 3, .tv_usec = 0 };
+            setsockopt(sock, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout));
+
+            if (connect(sock, res->ai_addr, res->ai_addrlen) == 0) {
+                // Сервер ответил! Если данные еще не ушли (статус не DATA_OK), ставим мигание 1с/1с
+                if (current_led_state == LED_STATE_WIFI_ONLY) {
+                    set_led_state(LED_STATE_SERVER_REACH);
+                }
+            }
+            close(sock);
+        }
+        freeaddrinfo(res);
+    }
+
+    // Задача выполнила свою работу и сама удаляется, возвращая стек в Heap
+    vTaskDelete(NULL);
+}
+
+
