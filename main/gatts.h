@@ -10,3 +10,4 @@ extern uint16_t sensor_handle;
 extern uint16_t command_handle;
 extern esp_gatt_if_t sensor_gatt_if;
 extern uint16_t sensor_conn_id;
+extern uint32_t ble_last_rx_activity;

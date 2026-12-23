@@ -5,6 +5,7 @@
 #include "esp_gap_ble_api.h"
 #include "esp_gatts_api.h"
 #include "esp_bt_defs.h" // Все UUID здесь
+#include "esp_blufi.h"
 
 #include "gatts.h"
 #include "sensor.h"
@@ -21,6 +22,28 @@ esp_gatt_if_t sensor_gatt_if = ESP_GATT_IF_NONE;
 
 uint16_t sensor_conn_id = 0xffff;
 
+uint32_t ble_last_rx_activity = 0;
+
+volatile bool ble_stream_allowed = false;
+
+// Глобальная структура параметров, чтобы помнить адрес устройства
+static esp_ble_conn_update_params_t global_conn_params = {0};
+
+void apply_ble_fast_parameters(void *arg) {
+    vTaskDelay(pdMS_TO_TICKS(3000)); // Вежливо ждем 3 секунды, пока BluFi настроится
+    
+    if (sensor_conn_id != 0xffff) {
+        ESP_LOGI("GATTS_SPEED", "Applying 2-second Supervision Timeout and High-Speed interval...");
+        
+        global_conn_params.min_int = 0x0009; // 11.25 мс
+        global_conn_params.max_int = 0x000C; // 15 мс
+        global_conn_params.latency = 0;
+        global_conn_params.timeout = 200;         // Жесткие 2 секунды контроля связи
+
+        esp_ble_gap_update_conn_params(&global_conn_params);
+    }
+    vTaskDelete(NULL); // Удаляем временную задачу
+}
 void sensor_gatts_cb(esp_gatts_cb_event_t event, esp_gatt_if_t gatts_if, esp_ble_gatts_cb_param_t *param) 
 {
     switch (event) {
@@ -77,26 +100,32 @@ void sensor_gatts_cb(esp_gatts_cb_event_t event, esp_gatt_if_t gatts_if, esp_ble
 			break;
 		
         case ESP_GATTS_CONNECT_EVT:
-                sensor_conn_id = param->connect.conn_id;
-				ESP_LOGI("GATTS", "BLE connected, updating connection parameters...");
+			sensor_conn_id = param->connect.conn_id;
+			sensor_gatt_if = gatts_if;
+			ble_stream_allowed = false; // Ждем стартовой команды от Flutter (наш предохранитель)
+			
+			ESP_LOGI("GATTS", "BLE physically connected. Scheduling parameter update...");
 
-//				// Формируем запрос на скоростные параметры связи (Low Latency / High Speed)
-//				esp_ble_conn_update_params_t conn_params = {0};
-//				memcpy(conn_params.bda, param->connect.remote_bda, sizeof(esp_bd_addr_t));
-//				conn_params.min_int = 0x0009; // 9 * 1.25мс = 11.25 мс (минум по спецификации)
-//				conn_params.max_int = 0x000C; // 12 * 1.25мс = 15 мс (максимум для разгона)
-//				conn_params.latency = 0;           // Без задержки пропуска пакетов
-//				conn_params.timeout = 400;         // Таймаут 4 секунды
-//
-//				// Отправляем запрос мастеру (смартфону)
-//				esp_ble_gap_update_conn_params(&conn_params);
+			// Запоминаем MAC-адрес подключившегося телефона
+			memcpy(global_conn_params.bda, param->connect.remote_bda, sizeof(esp_bd_addr_t));
+
+			// Создаем временную мимолетную задачу для отложенного разгона
+			xTaskCreate(apply_ble_fast_parameters, "ble_param_task", 2048, NULL, 5, NULL);
             break;
 
         case ESP_GATTS_DISCONNECT_EVT:
             sensor_conn_id = 0xffff;
+			ble_stream_allowed = false;
+			ESP_LOGW("GATTS", "BLE Disconnected. Resetting status and restarting advertising...");
+			// Сразу включаем рекламу, чтобы телефон при перезапуске приложения мгновенно нашел прибор
+			esp_blufi_disconnect();
+			//esp_ble_adv_params_t adv_params;
+			//esp_ble_gap_start_advertising(&adv_params); 
+
             break;
 
 		case ESP_GATTS_WRITE_EVT:
+			ble_stream_allowed = true;
 		   if (param->write.need_rsp) {
 				esp_gatt_rsp_t gatt_rsp;
 				memset(&gatt_rsp, 0, sizeof(esp_gatt_rsp_t));
@@ -221,6 +250,10 @@ void sensor_gatts_cb(esp_gatts_cb_event_t event, esp_gatt_if_t gatts_if, esp_ble
 					snprintf(rsp_str, sizeof(rsp_str), "LOG_INT:%lu", log_interval_sec);
 					send_ble_data(rsp_str); // Отправляем текущее значение во Flutter
 				}
+				if (strcmp(cmd_str, "GET_ERRORS") == 0) {
+					ESP_LOGI("GATTS", "Запрос архивных ошибок из RAM");
+					send_server_errors();
+				}
 
 				free(cmd_str);
 			}
@@ -233,7 +266,7 @@ void sensor_gatts_cb(esp_gatts_cb_event_t event, esp_gatt_if_t gatts_if, esp_ble
 
 void send_ble_data(const char* data)
 {
-    if (sensor_gatt_if == ESP_GATT_IF_NONE || sensor_conn_id == 0xffff) return;
+    if (sensor_gatt_if == ESP_GATT_IF_NONE || sensor_conn_id == 0xffff || !ble_stream_allowed) return;
 
     if (xSemaphoreTake(ble_send_mutex, portMAX_DELAY) == pdTRUE) {
 		esp_err_t send_err;
@@ -253,4 +286,5 @@ void send_ble_data(const char* data)
         xSemaphoreGive(ble_send_mutex);
     }
 }
+
 
