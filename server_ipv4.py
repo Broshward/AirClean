@@ -24,7 +24,7 @@ def start_server():
                     # Проверяем разницу во времени
                     interval = current_time - last_received_time
                     
-                    if last_received_time != 0 and interval < 60:
+                    if last_received_time != 0 and interval < 6*60:
                         # Если прошло меньше 60 секунд
                         error_msg = f"INTERVAL {int(interval)}s < 1m"
                         print(f"[{time_stamp}] Ошибка от {addr}: {error_msg}\n")
